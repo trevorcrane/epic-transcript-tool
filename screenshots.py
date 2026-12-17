@@ -326,35 +326,56 @@ def media_duration_seconds(ffmpeg_bin: str, video: Path) -> float:
 def download_360p(url: str, work_dir: Path, yt_dlp_bin: str, ffmpeg_bin: str, timeout: int = 300) -> Path:
     url = canonical_youtube_watch_url(url)
     public_http_url(url)
-    dest = work_dir / "video-360p.mp4"
+    # YouTube sometimes answers 403 for one format family (e.g. avc1 mp4) but not another,
+    # so try several format/client combinations before giving up. Keep stderr so the real
+    # reason is visible in the server log (the API still returns the generic public message).
     attempts = [
         {"extractor": None, "fmt": YT_DLP_FORMAT},
+        {"extractor": None, "fmt": "bestvideo[height<=360]/best[height<=360]", "sort": "res:360"},
         {"extractor": "youtube:player_client=android", "fmt": YT_DLP_FORMAT + "/18"},
+        {"extractor": "youtube:player_client=tv", "fmt": "bestvideo[height<=360]/best[height<=360]"},
+        {"extractor": "youtube:player_client=mweb", "fmt": "bestvideo[height<=360]/best[height<=360]"},
     ]
     max_size = f"{screenshot_max_download_mb()}M"
+    last_err = ""
     for attempt in attempts:
-        if dest.exists():
-            dest.unlink()
+        for stale in work_dir.glob("video-360p.*"):
+            stale.unlink()
         cmd = [
             yt_dlp_bin,
             "--ffmpeg-location", str(Path(ffmpeg_bin).parent),
             "--no-warnings",
+            "--merge-output-format", "mp4",
             "--use-extractors", "youtube",
             "--no-playlist",
             "--no-progress",
             "--max-filesize", max_size,
             "--socket-timeout", "20",
-            "--retries", "2",
+            "--retries", "3",
             "--fragment-retries", "2",
         ]
         if attempt["extractor"]:
             cmd.extend(["--extractor-args", attempt["extractor"]])
-        cmd.extend(["-f", attempt["fmt"], "-o", str(dest), url])
-        proc = run_bounded(cmd, timeout=timeout, text=True)
-        if proc.returncode == 0 and dest.exists() and dest.stat().st_size >= 1024:
-            return dest
-        LOGGER.warning("360p download attempt failed (client=%s)", attempt["extractor"] or "default")
-    raise RuntimeError("360p video download failed")
+        if attempt.get("sort"):
+            cmd.extend(["-S", attempt["sort"]])
+        cmd.extend(["-f", attempt["fmt"], "-o", str(work_dir / "video-360p.%(ext)s"), url])
+        try:
+            proc = run_bounded(cmd, timeout=timeout, text=True)
+        except subprocess.TimeoutExpired:
+            last_err = "yt-dlp timed out"
+            LOGGER.warning("360p download attempt timed out (client=%s)", attempt["extractor"] or "default")
+            continue
+        found = next((p for p in sorted(work_dir.glob("video-360p.*")) if p.stat().st_size >= 1024), None)
+        if proc.returncode == 0 and found:
+            return found
+        last_err = (proc.stderr or proc.stdout or "")[-400:].strip()
+        LOGGER.warning(
+            "360p download attempt failed (client=%s, fmt=%s): %s",
+            attempt["extractor"] or "default",
+            attempt["fmt"],
+            last_err,
+        )
+    raise RuntimeError("360p video download failed: " + last_err)
 
 
 def grab_frame_at(ffmpeg_bin: str, video: Path, seconds: float, dest: Path) -> Optional[Path]:
