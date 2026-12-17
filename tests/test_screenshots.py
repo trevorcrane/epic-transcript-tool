@@ -1,6 +1,7 @@
 """Synthetic + proof-frame tests for screenshot capture (no paid APIs)."""
 from __future__ import annotations
 
+import logging
 import os
 import shutil
 import signal
@@ -26,6 +27,7 @@ from screenshots import (  # noqa: E402
     capture_from_url,
     capture_from_video,
     dedupe_frames,
+    YT_DLP_FORMAT,
     download_360p,
     format_timestamp,
     grab_frame_at,
@@ -394,20 +396,116 @@ def test_download_360p_sets_bounds_for_canonical_youtube_url(monkeypatch, tmp_pa
             "https://youtu.be/abcdefghijk?next=http://127.0.0.1/latest/meta-data",
             tmp_path, "yt-dlp", "ffmpeg",
         )
-    except RuntimeError:
-        pass
+    except RuntimeError as exc:
+        assert "nope" in str(exc)
     else:
         raise AssertionError("expected the failed download to raise")
-    assert called
+    assert len(called) == 5
     command = called[0]
     assert "--no-playlist" in command
     assert "--max-filesize" in command
+    assert "--merge-output-format" in command
+    assert command[command.index("--merge-output-format") + 1] == "mp4"
+    assert command[command.index("--retries") + 1] == "3"
+    assert command[command.index("-o") + 1].endswith("video-360p.%(ext)s")
     assert "--use-extractors" in command
     assert command[command.index("--use-extractors") + 1] == "youtube"
     assert command[-1] == CANONICAL
     assert "127.0.0.1" not in " ".join(command)
     assert "169.254.169.254" not in " ".join(command)
     assert "evil.example" not in " ".join(command)
+
+
+def _attempt_fields(cmd: list[str]) -> tuple[str | None, str, str | None]:
+    extractor = None
+    if "--extractor-args" in cmd:
+        extractor = cmd[cmd.index("--extractor-args") + 1]
+    sort = cmd[cmd.index("-S") + 1] if "-S" in cmd else None
+    return extractor, cmd[cmd.index("-f") + 1], sort
+
+
+def test_download_360p_tries_each_client_and_reports_the_last_error(monkeypatch, tmp_path, caplog):
+    calls = []
+    present_at_start = []
+
+    class Proc:
+        def __init__(self):
+            self.returncode = 1
+            self.stdout = ""
+            self.stderr = "ERROR: HTTP Error 403: Forbidden. Sign in to confirm you're not a bot."
+
+    _public_youtube_dns(monkeypatch)
+    (tmp_path / "video-360p.mp4").write_bytes(b"x" * 2000)
+    (tmp_path / "video-360p.webm").write_bytes(b"y" * 2000)
+    (tmp_path / "keep.txt").write_text("keep", encoding="utf-8")
+
+    def fake_bounded(cmd, *, timeout, text=False):
+        calls.append(list(cmd))
+        present_at_start.append(sorted(p.name for p in tmp_path.glob("video-360p.*")))
+        (tmp_path / "video-360p.mp4").write_bytes(b"x" * 2000)
+        (tmp_path / "video-360p.part").write_bytes(b"partial")
+        return Proc()
+
+    monkeypatch.setattr("screenshots.run_bounded", fake_bounded)
+    caplog.set_level(logging.WARNING, logger="epic-screenshots")
+    try:
+        download_360p("https://www.youtube.com/watch?v=abcdefghijk", tmp_path, "yt-dlp", "ffmpeg")
+    except RuntimeError as exc:
+        message = str(exc)
+    else:
+        raise AssertionError("expected the failed download to raise")
+    assert "confirm you're not a bot" in message
+    assert "360p video download failed:" in message
+    assert len(calls) == 5
+    assert present_at_start == [[]] * 5
+    assert (tmp_path / "keep.txt").read_text(encoding="utf-8") == "keep"
+    assert [_attempt_fields(cmd) for cmd in calls] == [
+        (None, YT_DLP_FORMAT, None),
+        (None, "bestvideo[height<=360]/best[height<=360]", "res:360"),
+        ("youtube:player_client=android", YT_DLP_FORMAT + "/18", None),
+        ("youtube:player_client=tv", "bestvideo[height<=360]/best[height<=360]", None),
+        ("youtube:player_client=mweb", "bestvideo[height<=360]/best[height<=360]", None),
+    ]
+    for cmd in calls:
+        assert cmd[cmd.index("--retries") + 1] == "3"
+        assert cmd[cmd.index("--merge-output-format") + 1] == "mp4"
+        assert cmd[cmd.index("-o") + 1].endswith("video-360p.%(ext)s")
+        assert cmd[-1] == CANONICAL
+    assert any("confirm you're not a bot" in rec.message for rec in caplog.records)
+
+
+def test_download_360p_returns_whatever_file_landed(monkeypatch, tmp_path):
+    calls = []
+
+    class Proc:
+        def __init__(self, code, stderr):
+            self.returncode = code
+            self.stdout = ""
+            self.stderr = stderr
+
+    _public_youtube_dns(monkeypatch)
+
+    def fake_bounded(cmd, *, timeout, text=False):
+        calls.append(list(cmd))
+        n = len(calls)
+        if n == 1:
+            raise subprocess.TimeoutExpired(cmd, timeout)
+        if n < 4:
+            (tmp_path / "video-360p.mp4").write_bytes(b"tiny")
+            return Proc(0, "")
+        (tmp_path / "video-360p.mp4").write_bytes(b"tiny")
+        (tmp_path / "video-360p.mkv").write_bytes(b"m" * 1200)
+        return Proc(0, "")
+
+    monkeypatch.setattr("screenshots.run_bounded", fake_bounded)
+    found = download_360p(
+        "https://youtu.be/abcdefghijk",
+        tmp_path, "yt-dlp", "ffmpeg",
+    )
+    assert found == tmp_path / "video-360p.mkv"
+    assert found.stat().st_size >= 1024
+    assert len(calls) == 4
+    assert _attempt_fields(calls[3])[0] == "youtube:player_client=tv"
 
 
 def test_safe_paths_reject_traversal(tmp_path):
@@ -462,8 +560,8 @@ def test_download_360p_timeout_leaves_no_descendants(tmp_path, monkeypatch):
     try:
         download_360p("https://www.youtube.com/watch?v=abcdefghijk", tmp_path, str(stub), "ffmpeg", timeout=1)
         raised = False
-    except subprocess.TimeoutExpired:
-        raised = True
+    except RuntimeError as exc:
+        raised = "yt-dlp timed out" in str(exc)
         time.sleep(0.3)
     finally:
         survivors = _marked_processes(marker)
@@ -548,6 +646,7 @@ def test_m3_sigterm_ignoring_grandchild_also_reaped(tmp_path, monkeypatch):
                 if kind == "grab":
                     grab_frame_at(str(stub), tmp_path / "clip.mp4", 1.0, tmp_path / f"{kind}.jpg")
                 else:
+                    (tmp_path / kind).mkdir()
                     download_360p(
                         "https://www.youtube.com/watch?v=abcdefghijk",
                         tmp_path / kind, str(stub), "ffmpeg", timeout=1,
@@ -555,6 +654,9 @@ def test_m3_sigterm_ignoring_grandchild_also_reaped(tmp_path, monkeypatch):
                 raised = False
             except subprocess.TimeoutExpired:
                 raised = True
+                time.sleep(0.4)
+            except RuntimeError as exc:
+                raised = kind == "download" and "yt-dlp timed out" in str(exc)
                 time.sleep(0.4)
             finally:
                 survivors = _marked_processes(marker)
